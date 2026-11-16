@@ -686,6 +686,34 @@ _CONFIGS = [
         keep_period=20_000,
     ),
     TrainConfig(
+        # B300, GPUs 0-3, data parallel (fsdp=1). Needs the team B300 environment: the cuBLAS 12.9
+        # venv, its CUDA 12.9 ptxas first on PATH and XLA_FLAGS=--xla_gpu_enable_triton_gemm=false.
+        # Measured 5.95 s/step; one sqrt-weighted epoch is 10,498 steps at batch 1024.
+        name="pi05_kitchen_bci_b300",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
+        data=LeRobotKitchenBCIDataConfig(
+            # CPFS copy of /mnt/data/jiayu/kitchen_bci_v3_40pi_20261114 (~9x faster to read).
+            repo_id="/mnt/dex/b300/home/qujiayu/datasets/jiayu/kitchen_bci_v3_40pi_20261114",
+            fine_instruction_probability=0.5,
+        ),
+        batch_size=1024,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=750,
+            # 1e-4 at batch 256 scaled by sqrt(1024 / 256).
+            peak_lr=2e-4,
+            decay_steps=11_000,
+            decay_lr=2e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
+        num_train_steps=11_000,
+        # Containers can restart: save often, keep only the latest plus 5k multiples (~42 GB each).
+        save_interval=1_000,
+        keep_period=5_000,
+        num_workers=32,
+    ),
+    TrainConfig(
         # Pipeline check on one episode per case (114 episodes); not a research run.
         name="pi05_kitchen_bci_smoke",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
