@@ -4,6 +4,7 @@ import abc
 from collections.abc import Sequence
 import dataclasses
 import difflib
+import json
 import logging
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
@@ -19,6 +20,7 @@ import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
+import openpi.policies.kitchen_bci_policy as kitchen_bci_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
@@ -96,6 +98,10 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
+
+    # Optional per-episode integer repeat counts (LeRobot data loader): each episode's
+    # frames are sampled that many times per pass, i.e. sampling weights.
+    episode_repeats: Sequence[int] | None = None
 
 
 class GroupFactory(Protocol):
@@ -275,6 +281,80 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotKitchenBCIDataConfig(DataConfigFactory):
+    """FR3/UMI bimanual kitchen dataset of the BCI project (see examples/kitchen_bci).
+
+    ``repo_id`` is the absolute path of a local LeRobot v2.1 dataset. Unless ``assets``
+    is set, norm stats are read from that directory (where compute_norm_stats.py
+    writes them) and saved into checkpoints under the dataset's directory name.
+    Prompts come from the dataset: the episode (coarse) instruction, or with
+    ``fine_instruction_probability`` the current stage (fine) instruction, see
+    ``kitchen_bci_policy.InstructionGranularity``. Per-episode sampling repeats are
+    read from the dataset's meta/kitchen_bci.json. Training-only parts are skipped
+    when the dataset is not present (e.g. on an inference machine).
+    """
+
+    fine_instruction_probability: float = 0.5
+    use_episode_repeats: bool = True
+    # Joints only; gripper channels always stay absolute (different state/action units).
+    use_delta_joint_actions: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        factory = self
+        if self.repo_id is not tyro.MISSING and self.assets.asset_id is None:
+            dataset = pathlib.PurePath(self.repo_id)
+            if dataset.is_absolute():
+                factory = dataclasses.replace(
+                    self, assets=AssetsConfig(assets_dir=str(dataset.parent), asset_id=dataset.name)
+                )
+        repack_inputs = [
+            _transforms.RepackTransform(
+                {
+                    "observation/images/camera1": "observation.images.camera1",
+                    "observation/images/camera2": "observation.images.camera2",
+                    "observation/images/camera3": "observation.images.camera3",
+                    "observation/state": "observation.state",
+                    "actions": "action",
+                    "prompt": "prompt",
+                }
+            )
+        ]
+        episode_repeats = None
+        meta_dir = pathlib.Path(self.repo_id) / "meta" if self.repo_id is not tyro.MISSING else None
+        if meta_dir is not None and (meta_dir / "tasks.jsonl").is_file():
+            tasks = {}
+            for line in (meta_dir / "tasks.jsonl").read_text().splitlines():
+                row = json.loads(line)
+                tasks[int(row["task_index"])] = row["task"]
+            repack_inputs.insert(
+                0, kitchen_bci_policy.InstructionGranularity(tasks, self.fine_instruction_probability)
+            )
+            if self.use_episode_repeats:
+                extra = json.loads((meta_dir / "kitchen_bci.json").read_text())
+                episode_repeats = tuple(int(r) for r in extra["episode_repeats"])
+        data_transforms = _transforms.Group(
+            inputs=[kitchen_bci_policy.KitchenBCIInputs(model_type=model_config.model_type)],
+            outputs=[kitchen_bci_policy.KitchenBCIOutputs()],
+        )
+        if self.use_delta_joint_actions:
+            delta_action_mask = _transforms.make_bool_mask(7, -1, 7, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+        return dataclasses.replace(
+            factory.create_base_config(assets_dirs, model_config),
+            repack_transforms=_transforms.Group(inputs=repack_inputs),
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
+            action_sequence_keys=("action",),
+            prompt_from_task=False,
+            episode_repeats=episode_repeats,
         )
 
 
@@ -568,6 +648,54 @@ _CONFIGS = [
             assets=AssetsConfig(asset_id="trossen"),
         ),
         policy_metadata={"reset_pose": [0, -1.5, 1.5, 0, 0, 0]},
+    ),
+    #
+    # BCI kitchen (FR3/UMI bimanual, MuJoCo), see examples/kitchen_bci/README.md.
+    #
+    TrainConfig(
+        name="pi05_kitchen_bci",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
+        data=LeRobotKitchenBCIDataConfig(
+            # Absolute path of the LeRobot dataset built by examples/kitchen_bci/build_lerobot.py.
+            repo_id="/mnt/dex/a800/home/qujiayu/datasets/jiayu/kitchen_bci_v3_40pi_20261114",
+            fine_instruction_probability=0.5,
+        ),
+        # 8 GPUs x 32. The sqrt-repeated dataset has 10,749,084 samples per pass, i.e.
+        # 41,989 steps per epoch at batch 256; 84,000 steps = 2 epochs.
+        batch_size=256,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=3_000,
+            # 5e-5 at batch 64 scaled by sqrt(256 / 64).
+            peak_lr=1e-4,
+            decay_steps=84_000,
+            decay_lr=1e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=84_000,
+        save_interval=5_000,
+        # A checkpoint with optimizer state is ~42 GB: keep 20k multiples plus the latest.
+        keep_period=20_000,
+    ),
+    TrainConfig(
+        # Pipeline check on one episode per case (114 episodes); not a research run.
+        name="pi05_kitchen_bci_smoke",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
+        data=LeRobotKitchenBCIDataConfig(
+            repo_id="/mnt/dex/a800/home/qujiayu/datasets/jiayu/kitchen_bci_test_percase1",
+            fine_instruction_probability=0.5,
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=50, peak_lr=5e-5, decay_steps=300, decay_lr=5e-6),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=300,
+        log_interval=25,
+        save_interval=300,
+        keep_period=None,
+        wandb_enabled=False,
     ),
     TrainConfig(
         name="pi05_aloha",

@@ -127,6 +127,26 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+class RepeatedEpisodesDataset(Dataset):
+    """Samples every frame of episode e ``repeats[e]`` times per pass (integer episode weights)."""
+
+    def __init__(self, dataset: lerobot_dataset.LeRobotDataset, repeats: Sequence[int]):
+        starts = [int(i) for i in dataset.episode_data_index["from"]]
+        ends = [int(i) for i in dataset.episode_data_index["to"]]
+        if len(repeats) != len(starts) or min(repeats) < 1:
+            raise ValueError("episode_repeats needs one positive count per dataset episode")
+        self._dataset = dataset
+        self._indices = np.concatenate(
+            [np.tile(np.arange(s, e), int(r)) for s, e, r in zip(starts, ends, repeats, strict=True)]
+        )
+
+    def __getitem__(self, index: SupportsIndex) -> dict:
+        return self._dataset[int(self._indices[index.__index__()])]
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -144,6 +164,8 @@ def create_torch_dataset(
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
     )
+    if data_config.episode_repeats is not None:
+        dataset = RepeatedEpisodesDataset(dataset, data_config.episode_repeats)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
