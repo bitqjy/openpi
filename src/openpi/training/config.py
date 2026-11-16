@@ -284,6 +284,11 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
         )
 
 
+# pi05_base weights for the BCI kitchen configs (same content as
+# gs://openpi-assets/checkpoints/pi05_base/params, which is slow to fetch from the B300).
+KITCHEN_BCI_PI05_BASE = "/mnt/data/base_model/pi05_base/params"
+
+
 @dataclasses.dataclass(frozen=True)
 class LeRobotKitchenBCIDataConfig(DataConfigFactory):
     """FR3/UMI bimanual kitchen dataset of the BCI project (see examples/kitchen_bci).
@@ -656,8 +661,9 @@ _CONFIGS = [
         name="pi05_kitchen_bci",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
         data=LeRobotKitchenBCIDataConfig(
-            # Absolute path of the LeRobot dataset built by examples/kitchen_bci/build_lerobot.py.
-            repo_id="/mnt/dex/a800/home/qujiayu/datasets/jiayu/kitchen_bci_v3_40pi_20261114",
+            # Absolute path of the LeRobot dataset built by examples/kitchen_bci/build_lerobot.py
+            # (B300: OSS bucket mounted at /mnt/data; norm_stats.json is inside the dataset).
+            repo_id="/mnt/data/jiayu/kitchen_bci_v3_40pi_20261114",
             fine_instruction_probability=0.5,
         ),
         # 8 GPUs x 32. The sqrt-repeated dataset has 10,749,084 samples per pass, i.e.
@@ -672,7 +678,8 @@ _CONFIGS = [
         ),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # Local copy of gs://openpi-assets/checkpoints/pi05_base/params on the B300 mount.
+        weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
         num_train_steps=84_000,
         save_interval=5_000,
         # A checkpoint with optimizer state is ~42 GB: keep 20k multiples plus the latest.
@@ -683,14 +690,14 @@ _CONFIGS = [
         name="pi05_kitchen_bci_smoke",
         model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
         data=LeRobotKitchenBCIDataConfig(
-            repo_id="/mnt/dex/a800/home/qujiayu/datasets/jiayu/kitchen_bci_test_percase1",
+            repo_id="/mnt/data/jiayu/kitchen_bci_test_percase1",
             fine_instruction_probability=0.5,
         ),
         batch_size=32,
         lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=50, peak_lr=5e-5, decay_steps=300, decay_lr=5e-6),
         optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
         num_train_steps=300,
         log_interval=25,
         save_interval=300,

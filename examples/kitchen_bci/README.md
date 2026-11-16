@@ -21,7 +21,7 @@ randomized initial scene, 25 Hz, independent exact replay.
 
    ```bash
    uv run examples/kitchen_bci/build_lerobot.py --staging <staging dir> \
-     --output /mnt/dex/a800/home/qujiayu/datasets/jiayu/kitchen_bci_v3_40pi_20261114
+     --output <dataset dir>
    ```
 
 3. **Norm stats** (quantile, state/action; written into the dataset directory, which
@@ -37,6 +37,10 @@ randomized initial scene, 25 Hz, independent exact replay.
    ```bash
    XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 uv run scripts/train.py pi05_kitchen_bci --exp-name=<run> --fsdp-devices=8
    ```
+
+On the B300 the dataset and `pi05_base` live on the OSS mount: `/mnt/data/jiayu/kitchen_bci_v3_40pi_20261114`
+(with `norm_stats.json`), `/mnt/data/jiayu/kitchen_bci_test_percase1` and
+`/mnt/data/base_model/pi05_base/params`; the configs point there.
 
 ## Dataset contract
 
