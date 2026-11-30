@@ -33,6 +33,10 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     pytorch_compile_mode: str | None = "max-autotune"
+    # RTC action conditioning: train with a clean action prefix of random length in
+    # [0, rtc_training_max_delay], driven at timestep 0 and excluded from the loss. Required
+    # for `RTCMode.TRAINED` inference; `RTCMode.GUIDED` is training-free and needs nothing.
+    rtc_training_max_delay: int = 0
 
     def __post_init__(self):
         if self.max_token_len is None:
@@ -46,6 +50,11 @@ class Pi0Config(_model.BaseModelConfig):
                 "max-autotune",
                 "max-autotune-no-cudagraphs",
             ]
+        if not 0 <= self.rtc_training_max_delay < self.action_horizon:
+            raise ValueError(
+                f"rtc_training_max_delay must be in [0, action_horizon={self.action_horizon}) so that every "
+                f"sample keeps a supervised step, got {self.rtc_training_max_delay}."
+            )
 
     @property
     @override
