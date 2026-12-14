@@ -764,6 +764,37 @@ _CONFIGS = [
         num_workers=32,
     ),
     TrainConfig(
+        # v4 Markov-visual + P0-funnel + atomic-boost (4,170 episodes) full fine-tune on B300 CPFS.
+        # Includes 4-view hierarchical prompt & paraphrase mixing, tail_trim, RTC (max_delay=12),
+        # and VLM anti-forgetting differential LR (0.1x VLM after 1,000-step freeze warmup).
+        name="pi05_kitchen_bci_v4_b300",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=50,
+            discrete_state_input=True,
+            action_dim=32,
+            rtc_training_max_delay=12,
+        ),
+        data=LeRobotKitchenBCIDataConfig(
+            repo_id="/mnt/dex/b300/home/qujiayu/datasets/jiayu/kitchen_bci_v4_40pi_boost_20261214",
+            fine_instruction_probability=0.5,
+        ),
+        batch_size=1024,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=2e-4,
+            decay_steps=22_000,
+            decay_lr=2e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0, vlm_lr_scale=0.1, vlm_freeze_steps=1_000),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
+        num_train_steps=22_000,
+        save_interval=1_000,
+        keep_period=5_000,
+        num_workers=32,
+    ),
+    TrainConfig(
         # Pipeline check on one episode per case (114 episodes); not a research run.
         name="pi05_kitchen_bci_smoke",
         model=pi0_config.Pi0Config(
