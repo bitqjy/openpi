@@ -28,6 +28,7 @@ import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
+from openpi.training.tail_trim import TailTrimConfig
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 
@@ -102,6 +103,8 @@ class DataConfig:
     # Optional per-episode integer repeat counts (LeRobot data loader): each episode's
     # frames are sampled that many times per pass, i.e. sampling weights.
     episode_repeats: Sequence[int] | None = None
+    # Optional per-episode exclusion of motionless end-of-episode anchors (see training/tail_trim.py).
+    tail_trim: TailTrimConfig | None = None
 
 
 class GroupFactory(Protocol):
@@ -177,6 +180,8 @@ class DataConfigFactory(abc.ABC):
     assets: AssetsConfig = dataclasses.field(default_factory=AssetsConfig)
     # Base config that will be updated by the factory.
     base_config: tyro.conf.Suppress[DataConfig | None] = None
+    # Optional per-episode exclusion of motionless end-of-episode anchors.
+    tail_trim: TailTrimConfig | None = None
 
     @abc.abstractmethod
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -191,6 +196,7 @@ class DataConfigFactory(abc.ABC):
             asset_id=asset_id,
             norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id),
             use_quantile_norm=model_config.model_type != ModelType.PI0,
+            tail_trim=self.tail_trim if self.tail_trim is not None and self.tail_trim.enabled else None,
         )
 
     def _load_norm_stats(self, assets_dir: epath.Path, asset_id: str | None) -> dict[str, _transforms.NormStats] | None:
@@ -304,9 +310,22 @@ class LeRobotKitchenBCIDataConfig(DataConfigFactory):
     """
 
     fine_instruction_probability: float = 0.5
+    coarse_weight: float = 0.35
+    atomic_weight: float = 0.30
+    bridge_weight: float = 0.20
+    remaining_weight: float = 0.15
+    subgoal_share_in_atomic: float = 0.20
+    paraphrase_probability: float = 0.75
     use_episode_repeats: bool = True
     # Joints only; gripper channels always stay absolute (different state/action units).
     use_delta_joint_actions: bool = False
+    tail_trim: TailTrimConfig | None = TailTrimConfig(
+        enabled=True,
+        arm_indices=(0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14),
+        gripper_indices=(7, 15),
+        gripper_change_threshold=0.02,
+        max_trim_seconds=2.2,
+    )
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -336,11 +355,31 @@ class LeRobotKitchenBCIDataConfig(DataConfigFactory):
             for line in (meta_dir / "tasks.jsonl").read_text().splitlines():
                 row = json.loads(line)
                 tasks[int(row["task_index"])] = row["task"]
-            repack_inputs.insert(
-                0, kitchen_bci_policy.InstructionGranularity(tasks, self.fine_instruction_probability)
+            extra = (
+                json.loads((meta_dir / "kitchen_bci.json").read_text())
+                if (meta_dir / "kitchen_bci.json").is_file()
+                else {}
             )
-            if self.use_episode_repeats:
-                extra = json.loads((meta_dir / "kitchen_bci.json").read_text())
+            task_variants = (
+                {int(k): tuple(v) for k, v in extra["task_variants"].items()}
+                if "task_variants" in extra
+                else None
+            )
+            repack_inputs.insert(
+                0,
+                kitchen_bci_policy.InstructionGranularity(
+                    tasks,
+                    fine_probability=self.fine_instruction_probability,
+                    coarse_weight=self.coarse_weight,
+                    atomic_weight=self.atomic_weight,
+                    bridge_weight=self.bridge_weight,
+                    remaining_weight=self.remaining_weight,
+                    subgoal_share_in_atomic=self.subgoal_share_in_atomic,
+                    task_variants=task_variants,
+                    paraphrase_probability=self.paraphrase_probability,
+                ),
+            )
+            if self.use_episode_repeats and "episode_repeats" in extra:
                 episode_repeats = tuple(int(r) for r in extra["episode_repeats"])
         data_transforms = _transforms.Group(
             inputs=[kitchen_bci_policy.KitchenBCIInputs(model_type=model_config.model_type)],
@@ -659,15 +698,20 @@ _CONFIGS = [
     #
     TrainConfig(
         name="pi05_kitchen_bci",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=50,
+            discrete_state_input=True,
+            action_dim=32,
+            rtc_training_max_delay=12,
+        ),
         data=LeRobotKitchenBCIDataConfig(
             # Absolute path of the LeRobot dataset built by examples/kitchen_bci/build_lerobot.py
             # (B300: OSS bucket mounted at /mnt/data; norm_stats.json is inside the dataset).
             repo_id="/mnt/data/jiayu/kitchen_bci_v3_40pi_20261114",
             fine_instruction_probability=0.5,
         ),
-        # 8 GPUs x 32. The sqrt-repeated dataset has 10,749,084 samples per pass, i.e.
-        # 41,989 steps per epoch at batch 256; 84,000 steps = 2 epochs.
+        # 8 GPUs x 32. The sqrt-repeated dataset has ~10.7M samples per pass (~40k steps/epoch at batch 256).
         batch_size=256,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=3_000,
@@ -676,7 +720,7 @@ _CONFIGS = [
             decay_steps=84_000,
             decay_lr=1e-5,
         ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0, vlm_lr_scale=0.1, vlm_freeze_steps=3_000),
         ema_decay=0.999,
         # Local copy of gs://openpi-assets/checkpoints/pi05_base/params on the B300 mount.
         weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
@@ -686,28 +730,34 @@ _CONFIGS = [
         keep_period=20_000,
     ),
     TrainConfig(
-        # B300, GPUs 0-3, data parallel (fsdp=1). Needs the team B300 environment: the cuBLAS 12.9
+        # B300, GPUs 0-3 or 0-7, data parallel (fsdp=1). Needs the team B300 environment: the cuBLAS 12.9
         # venv, its CUDA 12.9 ptxas first on PATH and XLA_FLAGS=--xla_gpu_enable_triton_gemm=false.
-        # Measured 5.95 s/step; one sqrt-weighted epoch is 10,498 steps at batch 1024.
+        # Measured 5.95 s/step on 4xB300 (~3.0 s/step on 8xB300); 22,000 steps >= 2 full sqrt-weighted epochs.
         name="pi05_kitchen_bci_b300",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=50,
+            discrete_state_input=True,
+            action_dim=32,
+            rtc_training_max_delay=12,
+        ),
         data=LeRobotKitchenBCIDataConfig(
-            # CPFS copy of /mnt/data/jiayu/kitchen_bci_v3_40pi_20261114 (~9x faster to read).
+            # CPFS copy of the built LeRobot dataset (~9x faster random access than OSS mount).
             repo_id="/mnt/dex/b300/home/qujiayu/datasets/jiayu/kitchen_bci_v3_40pi_20261114",
             fine_instruction_probability=0.5,
         ),
         batch_size=1024,
         lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=750,
-            # 1e-4 at batch 256 scaled by sqrt(1024 / 256).
+            warmup_steps=1_000,
+            # 1e-4 at batch 256 scaled by sqrt(1024 / 256); VLM gets 0.1x (2e-5) after 1k freeze warmup.
             peak_lr=2e-4,
-            decay_steps=11_000,
+            decay_steps=22_000,
             decay_lr=2e-5,
         ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0, vlm_lr_scale=0.1, vlm_freeze_steps=1_000),
         ema_decay=0.999,
         weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
-        num_train_steps=11_000,
+        num_train_steps=22_000,
         # Containers can restart: save often, keep only the latest plus 5k multiples (~42 GB each).
         save_interval=1_000,
         keep_period=5_000,
@@ -716,14 +766,20 @@ _CONFIGS = [
     TrainConfig(
         # Pipeline check on one episode per case (114 episodes); not a research run.
         name="pi05_kitchen_bci_smoke",
-        model=pi0_config.Pi0Config(pi05=True, action_horizon=50, discrete_state_input=True, action_dim=32),
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=50,
+            discrete_state_input=True,
+            action_dim=32,
+            rtc_training_max_delay=12,
+        ),
         data=LeRobotKitchenBCIDataConfig(
             repo_id="/mnt/data/jiayu/kitchen_bci_test_percase1",
             fine_instruction_probability=0.5,
         ),
         batch_size=32,
         lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=50, peak_lr=5e-5, decay_steps=300, decay_lr=5e-6),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0, vlm_lr_scale=0.1, vlm_freeze_steps=25),
         ema_decay=0.999,
         weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
         num_train_steps=300,

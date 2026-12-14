@@ -14,6 +14,7 @@ import torch
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
+import openpi.training.tail_trim as _tail_trim
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
@@ -128,13 +129,29 @@ class FakeDataset(Dataset):
 
 
 class RepeatedEpisodesDataset(Dataset):
-    """Samples every frame of episode e ``repeats[e]`` times per pass (integer episode weights)."""
+    """Samples every kept frame of episode e ``repeats[e]`` times per pass (integer episode weights)."""
 
-    def __init__(self, dataset: lerobot_dataset.LeRobotDataset, repeats: Sequence[int]):
+    def __init__(
+        self,
+        dataset: lerobot_dataset.LeRobotDataset,
+        repeats: Sequence[int],
+        keep: Sequence[int] | np.ndarray | None = None,
+    ):
         starts = [int(i) for i in dataset.episode_data_index["from"]]
-        ends = [int(i) for i in dataset.episode_data_index["to"]]
+        full_ends = [int(i) for i in dataset.episode_data_index["to"]]
         if len(repeats) != len(starts) or min(repeats) < 1:
             raise ValueError("episode_repeats needs one positive count per dataset episode")
+        if keep is None:
+            ends = full_ends
+        else:
+            if len(keep) != len(starts):
+                raise ValueError("keep needs one count per dataset episode")
+            ends = []
+            for s, e, k in zip(starts, full_ends, keep, strict=True):
+                k_int = int(k)
+                if not 1 <= k_int <= e - s:
+                    raise ValueError(f"keep count {k_int} outside episode length {e - s}")
+                ends.append(s + k_int)
         self._dataset = dataset
         self._indices = np.concatenate(
             [np.tile(np.arange(s, e), int(r)) for s, e, r in zip(starts, ends, repeats, strict=True)]
@@ -155,17 +172,27 @@ def create_torch_dataset(
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":
+        if data_config.tail_trim is not None:
+            raise ValueError("tail_trim cannot be applied to fake data")
         return FakeDataset(model_config, num_samples=1024)
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    dataset = lerobot_dataset.LeRobotDataset(
+    lerobot_ds = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
     )
+    dataset: Dataset = lerobot_ds
+    keep = None
+    if data_config.tail_trim is not None:
+        starts, lengths, keep = _tail_trim.compute_kept_anchors(
+            lerobot_ds, data_config.tail_trim, action_horizon, data_config.action_sequence_keys[0]
+        )
     if data_config.episode_repeats is not None:
-        dataset = RepeatedEpisodesDataset(dataset, data_config.episode_repeats)
+        dataset = RepeatedEpisodesDataset(lerobot_ds, data_config.episode_repeats, keep=keep)
+    elif keep is not None:
+        dataset = _tail_trim.TailTrimmedDataset(dataset, starts, lengths, keep)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
@@ -180,6 +207,8 @@ def create_rlds_dataset(
     *,
     shuffle: bool = False,
 ) -> Dataset:
+    if data_config.tail_trim is not None:
+        raise ValueError("tail_trim requires indexed LeRobot data, not RLDS")
     # At the moment, we only support DROID for RLDS datasets.
     return DroidRldsDataset(
         data_dir=data_config.rlds_data_dir,

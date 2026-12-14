@@ -31,8 +31,21 @@ CAMERAS = ("camera1", "camera2", "camera3")
 JOINTS = [f"{side}_q{i}" for side in ("left", "right") for i in range(1, 8)]
 STATE_NAMES = JOINTS[:7] + ["left_gripper_width_m"] + JOINTS[7:] + ["right_gripper_width_m"]
 ACTION_NAMES = JOINTS[:7] + ["left_gripper_opening_ratio"] + JOINTS[7:] + ["right_gripper_opening_ratio"]
-SCALARS = ("timestamp", "frame_index", "episode_index", "index", "task_index",
-           "fine_task_index", "frames_to_stage_end", "task_type_index")
+SCALARS = (
+    "timestamp",
+    "frame_index",
+    "episode_index",
+    "index",
+    "task_index",
+    "seq_coarse_task_index",
+    "fine_task_index",
+    "frames_to_stage_end",
+    "atomic_task_index",
+    "frames_to_atomic_end",
+    "rem_subgoal_task_index",
+    "rem_atomic_task_index",
+    "task_type_index",
+)
 
 
 def features() -> dict:
@@ -63,6 +76,37 @@ def stats(values: np.ndarray) -> dict:
             "std": values.std(0).tolist(), "count": [len(values)]}
 
 
+def _tile_segments(
+    segments: list[dict], count: int, task_ids: dict[str, int], index: int, label: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    inst = np.empty(count, np.int64)
+    rem = np.empty(count, np.int64)
+    to_end = np.empty(count, np.int64)
+    cursor = 0
+    for segment in segments:
+        if segment["start"] != cursor or segment["end"] <= segment["start"]:
+            raise ValueError(f"episode {index}: {label} segments do not tile the episode")
+        frames = np.arange(segment["start"], segment["end"])
+        inst[frames] = task_ids[segment["instruction"]]
+        rem[frames] = task_ids[segment.get("remaining_instruction", segment["instruction"])]
+        to_end[frames] = segment["end"] - frames
+        cursor = segment["end"]
+    if cursor != count:
+        raise ValueError(f"episode {index}: {label} segments do not cover the episode")
+    return inst, rem, to_end
+
+
+def _register_task(
+    task_ids: dict[str, int], task_variants: dict[str, list[str]], text: str, variants: list[str] | tuple[str, ...] = ()
+) -> int:
+    tid = task_ids.setdefault(text, len(task_ids))
+    bucket = task_variants.setdefault(str(tid), [text])
+    for variant in variants:
+        if variant and variant not in bucket:
+            bucket.append(variant)
+    return tid
+
+
 def write_episode(job) -> dict:
     """Write one episode's parquet and videos; returns its episodes/stats rows."""
     import datasets
@@ -80,25 +124,27 @@ def write_episode(job) -> dict:
     if verify and sha256(staging_dir / "policy.npz") != item["policy_data"]["sha256"]:
         raise ValueError(f"episode {index}: policy.npz hash mismatch")
     coarse = task_ids[item["coarse_instruction"]]
-    fine = np.empty(count, np.int64)
-    to_end = np.empty(count, np.int64)
-    cursor = 0
-    for segment in item["segments"]:
-        if segment["start"] != cursor or segment["end"] <= segment["start"]:
-            raise ValueError(f"episode {index}: fine segments do not tile the episode")
-        frames = np.arange(segment["start"], segment["end"])
-        fine[frames] = task_ids[segment["instruction"]]
-        to_end[frames] = segment["end"] - frames
-        cursor = segment["end"]
-    if cursor != count:
-        raise ValueError(f"episode {index}: fine segments do not cover the episode")
+    seq_coarse = task_ids[item.get("sequenced_coarse_instruction", item["coarse_instruction"])]
+    fine, rem_subgoal, to_end = _tile_segments(item["segments"], count, task_ids, index, "fine")
+    atomic_segs = item.get("atomic_segments", item["segments"])
+    atomic, rem_atomic, to_atomic_end = _tile_segments(atomic_segs, count, task_ids, index, "atomic")
     frame = np.arange(count, dtype=np.int64)
     columns = {
-        "observation.state": state, "action": action,
-        "timestamp": (frame / FPS).astype(np.float32), "frame_index": frame,
-        "episode_index": np.full(count, index, np.int64), "index": offset + frame,
-        "task_index": np.full(count, coarse, np.int64), "fine_task_index": fine,
-        "frames_to_stage_end": to_end, "task_type_index": np.full(count, type_id, np.int64),
+        "observation.state": state,
+        "action": action,
+        "timestamp": (frame / FPS).astype(np.float32),
+        "frame_index": frame,
+        "episode_index": np.full(count, index, np.int64),
+        "index": offset + frame,
+        "task_index": np.full(count, coarse, np.int64),
+        "seq_coarse_task_index": np.full(count, seq_coarse, np.int64),
+        "fine_task_index": fine,
+        "frames_to_stage_end": to_end,
+        "atomic_task_index": atomic,
+        "frames_to_atomic_end": to_atomic_end,
+        "rem_subgoal_task_index": rem_subgoal,
+        "rem_atomic_task_index": rem_atomic,
+        "task_type_index": np.full(count, type_id, np.int64),
     }
     parquet = output / f"data/chunk-{chunk:03d}/episode_{index:06d}.parquet"
     parquet.parent.mkdir(parents=True, exist_ok=True)
@@ -123,8 +169,11 @@ def write_episode(job) -> dict:
     for camera in CAMERAS:
         key = f"observation.images.{camera}"
         episode_stats[key] = item["image_stats"][key]
-    tasks = [item["coarse_instruction"]] + [
-        s["instruction"] for s in item["segments"] if s["instruction"] != item["coarse_instruction"]
+    tasks = [
+        item["coarse_instruction"],
+        item.get("sequenced_coarse_instruction", item["coarse_instruction"]),
+        *(s["instruction"] for s in item["segments"]),
+        *(s["instruction"] for s in item.get("atomic_segments", ())),
     ]
     return {
         "episode": {"episode_index": index, "tasks": list(dict.fromkeys(tasks)), "length": count},
@@ -172,9 +221,18 @@ def main(args: Args) -> None:
     if [i["episode_index"] for i in items] != list(range(len(items))) or len(items) != summary["episodes"]:
         raise ValueError("Staging episodes are not a complete 0..N-1 range")
     task_ids: dict[str, int] = {}
+    task_variants: dict[str, list[str]] = {}
     for item in items:
-        for text in [item["coarse_instruction"]] + [s["instruction"] for s in item["segments"]]:
-            task_ids.setdefault(text, len(task_ids))
+        coarse_text = item["coarse_instruction"]
+        seq_coarse_text = item.get("sequenced_coarse_instruction", coarse_text)
+        coarse_vars = list(item.get("coarse_instruction_variants", ()))
+        _register_task(task_ids, task_variants, coarse_text, coarse_vars)
+        _register_task(task_ids, task_variants, seq_coarse_text, [*coarse_vars, coarse_text])
+        for seg_list in (item["segments"], item.get("atomic_segments", item["segments"])):
+            for seg in seg_list:
+                _register_task(task_ids, task_variants, seg["instruction"], seg.get("instruction_variants", ()))
+                rem_text = seg.get("remaining_instruction", seg["instruction"])
+                _register_task(task_ids, task_variants, rem_text, seg.get("remaining_instruction_variants", ()))
     task_types = list(dict.fromkeys(item["task_type"] for item in items))
     offsets = np.concatenate([[0], np.cumsum([item["frames"] for item in items])[:-1]]).astype(int)
     output.mkdir(parents=True)
@@ -206,11 +264,18 @@ def main(args: Args) -> None:
     (meta / "episodes_stats.jsonl").write_text("".join(json.dumps(r["stats"]) + "\n" for r in rows))
     repeats, shares = sampling_repeats(items, args.repeat_rule)
     fine_tasks = sorted({s["instruction"] for i in items for s in i["segments"]})
+    atomic_tasks = sorted({s["instruction"] for i in items for s in i.get("atomic_segments", i["segments"])})
+    seq_coarse_tasks = sorted({i.get("sequenced_coarse_instruction", i["coarse_instruction"]) for i in items})
     extra = {
-        "schema": "kitchen_bci_lerobot_v1", "staging": str(staging), "staging_plan": json.loads(
+        "schema": "kitchen_bci_lerobot_v2", "staging": str(staging), "staging_plan": json.loads(
             (staging / "plan.json").read_text()),
-        "task_types": task_types, "coarse_tasks": sorted({i["coarse_instruction"] for i in items}),
-        "fine_tasks": fine_tasks, "repeat_rule": args.repeat_rule, "task_type_sampling": shares,
+        "task_types": task_types,
+        "coarse_tasks": sorted({i["coarse_instruction"] for i in items}),
+        "sequenced_coarse_tasks": seq_coarse_tasks,
+        "fine_tasks": fine_tasks,
+        "atomic_tasks": atomic_tasks,
+        "task_variants": task_variants,
+        "repeat_rule": args.repeat_rule, "task_type_sampling": shares,
         "episode_repeats": repeats,
         "episodes": [{k: item[k] for k in ("episode_index", "frames", "task_type", "seed", "source_sha256",
                                            "source_group", "postprocessing_status")}

@@ -77,34 +77,113 @@ class KitchenBCIOutputs(transforms.DataTransformFn):
         return {"actions": np.asarray(data["actions"][:, :ACTION_DIM])}
 
 
+BRIDGE_FORMATS: tuple[str, ...] = (
+    "Task: {coarse} Current step: {step}",
+    "Overall goal: {coarse} Active stage: {step}",
+    "Full plan: {coarse} Now execute: {step}",
+    "Goal: {coarse} Current action: {step}",
+)
+
+
+def _hold_at_stage_end(actions: np.ndarray, remaining: int) -> np.ndarray:
+    if remaining < 1:
+        raise ValueError("frames_to_stage_end must be >= 1")
+    out = np.array(actions, copy=True)
+    if remaining < len(out):
+        out[remaining:] = out[remaining - 1]
+    return out
+
+
 @dataclasses.dataclass(frozen=True)
 class InstructionGranularity(transforms.DataTransformFn):
-    """Train-time coarse/fine instruction mixing on raw LeRobot samples.
+    """Train-time hierarchical prompt & paraphrase mixing on raw LeRobot samples.
 
-    With probability ``fine_probability`` (only where the stage instruction differs
-    from the episode instruction) the prompt is the current stage's fine instruction
-    and actions past the end of that stage repeat the stage's last action. This is
-    what a stage exported as its own episode would give (LeRobot pads past an
-    episode end by repeating its last frame): after a fine instruction the policy
-    holds and waits for the next one. Otherwise the coarse instruction is used and
-    the action chunk continues across stage boundaries.
+    Supports both:
+    1. Legacy v1 2-level datasets (``task_index``, ``fine_task_index``, ``frames_to_stage_end``):
+       with probability ``fine_probability`` (when ``fine != coarse``), uses the stage prompt
+       and holds actions after ``frames_to_stage_end``; otherwise uses the coarse prompt.
+    2. v2 4-view hierarchical datasets (adding ``seq_coarse_task_index``, ``atomic_task_index``,
+       ``frames_to_atomic_end``, ``rem_subgoal_task_index``, ``rem_atomic_task_index`` and
+       optional ``task_variants`` in ``meta/kitchen_bci.json``):
+       - Coarse view (``coarse_weight``, default 35%): prefix-disambiguated or canonical full-task
+         prompt; continuous cross-stage action chunk.
+       - Atomic/Subgoal view (``atomic_weight``, default 30%): primitive skill prompt holding
+         cleanly at ``frames_to_atomic_end`` (plus ``subgoal_share_in_atomic`` on ``HEAT``
+         holding at ``frames_to_stage_end`` when ``fine != atomic``).
+       - Hierarchical bridge view (``bridge_weight``, default 20%): ``"Task: <coarse> Current step: <atomic>"``
+         aligning global task and active primitive representations with continuous actions.
+       - Markov remaining-plan view (``remaining_weight``, default 15%): suffix prompt for the
+         uncompleted remainder of the episode with continuous actions.
     """
 
-    # LeRobot meta.tasks: task_index -> instruction.
-    tasks: dict
+    # LeRobot meta.tasks: task_index -> canonical instruction.
+    tasks: dict[int, str]
     fine_probability: float = 0.5
     action_key: str = "action"
+    # 4-view weights on v2 multi-stage episodes:
+    coarse_weight: float = 0.35
+    atomic_weight: float = 0.30
+    bridge_weight: float = 0.20
+    remaining_weight: float = 0.15
+    subgoal_share_in_atomic: float = 0.20
+    # Optional controlled paraphrases: task_index -> tuple of phrasings (index 0 canonical).
+    task_variants: dict[int, tuple[str, ...]] | None = None
+    paraphrase_probability: float = 0.75
+
+    def _pick_prompt(self, task_id: int) -> str:
+        variants = self.task_variants.get(task_id) if self.task_variants else None
+        if not variants:
+            return self.tasks[task_id]
+        if len(variants) > 1 and self.paraphrase_probability > 0.0 and random.random() < self.paraphrase_probability:
+            return variants[random.randrange(len(variants))]
+        return variants[0]
 
     def __call__(self, data: dict) -> dict:
         coarse, fine = int(data["task_index"]), int(data["fine_task_index"])
         actions = data[self.action_key]
+
+        # Legacy v1 2-column dataset compatibility.
+        if "atomic_task_index" not in data:
+            if fine != coarse and random.random() < self.fine_probability:
+                held = _hold_at_stage_end(actions, int(data["frames_to_stage_end"]))
+                return {**data, self.action_key: held, "prompt": self._pick_prompt(fine)}
+            return {**data, "prompt": self._pick_prompt(coarse)}
+
+        seq_coarse = int(data.get("seq_coarse_task_index", coarse))
+        atomic = int(data["atomic_task_index"])
+
+        # Single-stage atomic episodes (or explicit coarse-only override fine_probability <= 0).
+        if (atomic == coarse and fine == coarse) or self.fine_probability <= 0.0:
+            return {**data, "prompt": self._pick_prompt(seq_coarse)}
+
+        total_w = self.coarse_weight + self.atomic_weight + self.bridge_weight + self.remaining_weight
+        if total_w <= 0.0:
+            return {**data, "prompt": self._pick_prompt(seq_coarse)}
+
         # random is reseeded per DataLoader worker by torch, unlike numpy.
-        if fine != coarse and random.random() < self.fine_probability:
-            remaining = int(data["frames_to_stage_end"])
-            if remaining < 1:
-                raise ValueError("frames_to_stage_end must be >= 1")
-            actions = np.array(actions, copy=True)
-            if remaining < len(actions):
-                actions[remaining:] = actions[remaining - 1]
-            return {**data, self.action_key: actions, "prompt": self.tasks[fine]}
-        return {**data, "prompt": self.tasks[coarse]}
+        draw = random.random() * total_w
+        if draw < self.coarse_weight:
+            return {**data, "prompt": self._pick_prompt(seq_coarse)}
+
+        draw -= self.coarse_weight
+        if draw < self.atomic_weight:
+            if fine != atomic and fine != coarse and random.random() < self.subgoal_share_in_atomic:
+                held = _hold_at_stage_end(actions, int(data["frames_to_stage_end"]))
+                return {**data, self.action_key: held, "prompt": self._pick_prompt(fine)}
+            held = _hold_at_stage_end(actions, int(data["frames_to_atomic_end"]))
+            return {**data, self.action_key: held, "prompt": self._pick_prompt(atomic)}
+
+        draw -= self.atomic_weight
+        if draw < self.bridge_weight:
+            coarse_text = self._pick_prompt(seq_coarse)
+            step_text = self._pick_prompt(atomic)
+            if self.task_variants and self.paraphrase_probability > 0.0 and random.random() < self.paraphrase_probability:
+                fmt = BRIDGE_FORMATS[random.randrange(len(BRIDGE_FORMATS))]
+            else:
+                fmt = BRIDGE_FORMATS[0]
+            return {**data, "prompt": fmt.format(coarse=coarse_text, step=step_text)}
+
+        rem_sub = int(data.get("rem_subgoal_task_index", fine))
+        rem_atom = int(data.get("rem_atomic_task_index", atomic))
+        rem_id = rem_atom if random.random() < 0.5 else rem_sub
+        return {**data, "prompt": self._pick_prompt(rem_id)}

@@ -48,3 +48,81 @@ def test_inputs_map_three_cameras_and_outputs_keep_sixteen_dims():
     assert all(inputs["image_mask"].values())
     outputs = kitchen_bci_policy.KitchenBCIOutputs()({"actions": np.zeros((50, 32))})
     assert outputs["actions"].shape == (50, 16)
+
+
+def _v2_sample(
+    *,
+    coarse: int = 0,
+    seq_coarse: int = 1,
+    fine: int = 2,
+    frames_to_stage_end: int = 6,
+    atomic: int = 3,
+    frames_to_atomic_end: int = 2,
+    rem_subgoal: int = 4,
+    rem_atomic: int = 5,
+) -> dict:
+    return {
+        "task_index": np.int64(coarse),
+        "seq_coarse_task_index": np.int64(seq_coarse),
+        "fine_task_index": np.int64(fine),
+        "frames_to_stage_end": np.int64(frames_to_stage_end),
+        "atomic_task_index": np.int64(atomic),
+        "frames_to_atomic_end": np.int64(frames_to_atomic_end),
+        "rem_subgoal_task_index": np.int64(rem_subgoal),
+        "rem_atomic_task_index": np.int64(rem_atomic),
+        "action": np.arange(10, dtype=np.float32)[:, None].repeat(16, axis=1),
+    }
+
+
+def test_v2_four_views_hold_only_on_atomic_or_subgoal():
+    tasks = {
+        0: "Wash apple. Heat burger. Deliver tray.",
+        1: "First, wash apple. Then, heat burger. Finally, deliver tray.",
+        2: "Heat the hamburger and place it on the serving tray.",
+        3: "Open the microwave door.",
+        4: "First, heat the hamburger and place it on the serving tray. Then, deliver tray.",
+        5: "First, open the microwave door. Then, put burger in microwave.",
+    }
+    # Atomic-only weight -> holds at frames_to_atomic_end=2 (repeats action[1]).
+    atomic_tf = kitchen_bci_policy.InstructionGranularity(
+        tasks, coarse_weight=0.0, atomic_weight=1.0, bridge_weight=0.0, remaining_weight=0.0, subgoal_share_in_atomic=0.0
+    )
+    res_atomic = atomic_tf(_v2_sample())
+    assert res_atomic["prompt"] == "Open the microwave door."
+    np.testing.assert_array_equal(res_atomic["action"][:, 0], [0, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+
+    # Subgoal share=1.0 inside HEAT -> holds at frames_to_stage_end=6 (repeats action[5]).
+    subgoal_tf = kitchen_bci_policy.InstructionGranularity(
+        tasks, coarse_weight=0.0, atomic_weight=1.0, bridge_weight=0.0, remaining_weight=0.0, subgoal_share_in_atomic=1.0
+    )
+    res_subgoal = subgoal_tf(_v2_sample())
+    assert res_subgoal["prompt"] == "Heat the hamburger and place it on the serving tray."
+    np.testing.assert_array_equal(res_subgoal["action"][:, 0], [0, 1, 2, 3, 4, 5, 5, 5, 5, 5])
+
+    # Bridge-only weight -> composes Task + Current step and keeps continuous cross-stage actions.
+    bridge_tf = kitchen_bci_policy.InstructionGranularity(
+        tasks, coarse_weight=0.0, atomic_weight=0.0, bridge_weight=1.0, remaining_weight=0.0
+    )
+    res_bridge = bridge_tf(_v2_sample())
+    assert res_bridge["prompt"] == (
+        "Task: First, wash apple. Then, heat burger. Finally, deliver tray. Current step: Open the microwave door."
+    )
+    np.testing.assert_array_equal(res_bridge["action"][:, 0], np.arange(10))
+
+    # Remaining-only weight -> picks Markov suffix prompt and keeps continuous cross-stage actions.
+    rem_tf = kitchen_bci_policy.InstructionGranularity(
+        tasks, coarse_weight=0.0, atomic_weight=0.0, bridge_weight=0.0, remaining_weight=1.0
+    )
+    res_rem = rem_tf(_v2_sample())
+    assert res_rem["prompt"] in {tasks[4], tasks[5]}
+    np.testing.assert_array_equal(res_rem["action"][:, 0], np.arange(10))
+
+
+def test_v2_paraphrase_sampling_and_single_stage_atomic():
+    tasks = {0: "Open the microwave door."}
+    variants = {0: ("Open the microwave door.", "Pull the microwave door open.", "Swing open the closed microwave door.")}
+    tf = kitchen_bci_policy.InstructionGranularity(tasks, task_variants=variants, paraphrase_probability=1.0)
+    sample = _v2_sample(coarse=0, seq_coarse=0, fine=0, atomic=0, rem_subgoal=0, rem_atomic=0)
+    seen = {tf(sample)["prompt"] for _ in range(80)}
+    assert len(seen) >= 2
+    assert seen.issubset(set(variants[0]))
