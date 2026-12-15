@@ -70,3 +70,25 @@ def test_vlm_freeze_warmup_and_differential_lr_on_pi05_dummy_model():
     act_step = float(jnp.abs(act_leaf).reshape(-1)[0])
     assert act_step > 0.0
     np.testing.assert_allclose(vlm_step / act_step, 0.1, rtol=1e-4)
+
+
+def test_pi05_rtc_per_token_adarms_compute_loss_and_grad():
+    cfg = pi0_config.Pi0Config(
+        pi05=True,
+        action_horizon=8,
+        action_dim=32,
+        max_token_len=16,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        rtc_training_max_delay=4,
+    )
+    model = cfg.create(jax.random.key(0))
+    obs, actions = cfg.fake_obs(batch_size=2), cfg.fake_act(batch_size=2)
+
+    def loss_fn(m):
+        return jnp.mean(m.compute_loss(jax.random.key(1), obs, actions, train=True))
+
+    loss, grads = nnx.value_and_grad(loss_fn)(model)
+    assert np.isfinite(float(loss))
+    grad_norms = [float(jnp.linalg.norm(v.value)) for v in grads.flat_state().values()]
+    assert all(np.isfinite(n) for n in grad_norms) and max(grad_norms) > 0.0
