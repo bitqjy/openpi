@@ -13,6 +13,7 @@ import json
 import pathlib
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import tyro
 
@@ -27,7 +28,7 @@ class Args:
     repo_id: str | None = None
 
 
-def _read_matrix(table: pq.lib.Table, column_name: str) -> np.ndarray:
+def _read_matrix(table: pa.Table, column_name: str) -> np.ndarray:
     col = table.column(column_name).combine_chunks()
     return col.flatten().to_numpy().reshape(len(col), -1).astype(np.float32, copy=False)
 
