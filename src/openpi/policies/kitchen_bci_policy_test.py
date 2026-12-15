@@ -105,7 +105,7 @@ def test_v2_four_views_hold_only_on_atomic_or_subgoal():
     )
     res_bridge = bridge_tf(_v2_sample())
     assert res_bridge["prompt"] == (
-        "Task: First, wash apple. Then, heat burger. Finally, deliver tray. Current step: Open the microwave door."
+        "First, wash apple. Then, heat burger. Finally, deliver tray. Current step: Open the microwave door."
     )
     np.testing.assert_array_equal(res_bridge["action"][:, 0], np.arange(10))
 

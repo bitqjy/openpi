@@ -78,7 +78,7 @@ class KitchenBCIOutputs(transforms.DataTransformFn):
 
 
 BRIDGE_FORMATS: tuple[str, ...] = (
-    "Task: {coarse} Current step: {step}",
+    "{coarse} Current step: {step}",
     "Overall goal: {coarse} Active stage: {step}",
     "Full plan: {coarse} Now execute: {step}",
     "Goal: {coarse} Current action: {step}",
@@ -110,7 +110,7 @@ class InstructionGranularity(transforms.DataTransformFn):
        - Atomic/Subgoal view (``atomic_weight``, default 30%): primitive skill prompt holding
          cleanly at ``frames_to_atomic_end`` (plus ``subgoal_share_in_atomic`` on ``HEAT``
          holding at ``frames_to_stage_end`` when ``fine != atomic``).
-       - Hierarchical bridge view (``bridge_weight``, default 20%): ``"Task: <coarse> Current step: <atomic>"``
+       - Hierarchical bridge view (``bridge_weight``, default 20%): ``"<coarse> Current step: <atomic>"``
          aligning global task and active primitive representations with continuous actions.
        - Markov remaining-plan view (``remaining_weight``, default 15%): suffix prompt for the
          uncompleted remainder of the episode with continuous actions.
