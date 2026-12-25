@@ -118,6 +118,70 @@ def test_v2_four_views_hold_only_on_atomic_or_subgoal():
     np.testing.assert_array_equal(res_rem["action"][:, 0], np.arange(10))
 
 
+def test_v2_canonical_coarse_share_preserves_eval_prompt_budget():
+    tasks = {
+        0: "Place the apple directly on the serving tray. Then, deliver the serving tray to the user with both arms.",
+        1: "First, place the apple directly on the serving tray. Then, deliver the serving tray to the user with both arms.",
+        2: "Place the apple directly on the serving tray.",
+        3: "Place the apple directly on the serving tray.",
+        4: "First, deliver the serving tray to the user with both arms.",
+        5: "Deliver the serving tray to the user with both arms.",
+    }
+    variants = {
+        1: (
+            tasks[1],
+            "Multi-step task: first, put the apple straight onto the wooden serving tray.",
+            "In sequence, first move the unwashed red apple.",
+            "Complete all steps: first, pick up the apple.",
+            tasks[0],
+        )
+    }
+    tf = kitchen_bci_policy.InstructionGranularity(
+        tasks,
+        coarse_weight=1.0,
+        atomic_weight=0.0,
+        bridge_weight=0.0,
+        remaining_weight=0.0,
+        canonical_coarse_share=0.50,
+        task_variants=variants,
+        paraphrase_probability=0.75,
+    )
+    import random
+    random.seed(0)
+    prompts = [tf(_v2_sample())["prompt"] for _ in range(400)]
+    canonical_rate = sum(p == tasks[0] for p in prompts) / len(prompts)
+    # 50% pinned + 50% * (0.75 / 5) = 57.5% (well above the old 15% starvation).
+    assert canonical_rate > 0.45
+
+
+def test_v2_motionless_internal_stage_tail_falls_through_to_continuous_transition():
+    tasks = {
+        0: "Place apple. Then, deliver tray.",
+        1: "First, place apple. Then, deliver tray.",
+        2: "Place apple.",
+        3: "Place apple.",
+        4: "Deliver tray.",
+        5: "Deliver tray.",
+    }
+    sample = _v2_sample(frames_to_atomic_end=3, frames_to_stage_end=3)
+    # First 3 frames are pure post-release settle dwell (static), followed by active transition to stage 2.
+    act = np.zeros((10, 16), dtype=np.float32)
+    act[3:] = np.arange(1, 8, dtype=np.float32)[:, None]
+    sample["action"] = act
+    tf = kitchen_bci_policy.InstructionGranularity(
+        tasks,
+        coarse_weight=0.0,
+        atomic_weight=1.0,
+        bridge_weight=0.0,
+        remaining_weight=0.0,
+        canonical_coarse_share=1.0,
+    )
+    res = tf(sample)
+    # Must NOT clamp action[3:] to 0; must fall through to continuous cross-stage coarse prompt.
+    assert res["prompt"] == tasks[0]
+    np.testing.assert_array_equal(res["action"][:, 0], act[:, 0])
+
+
 def test_v2_paraphrase_sampling_and_single_stage_atomic():
     tasks = {0: "Open the microwave door."}
     variants = {0: ("Open the microwave door.", "Pull the microwave door open.", "Swing open the closed microwave door.")}

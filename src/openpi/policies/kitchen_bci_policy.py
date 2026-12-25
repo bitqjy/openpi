@@ -94,6 +94,22 @@ def _hold_at_stage_end(actions: np.ndarray, remaining: int) -> np.ndarray:
     return out
 
 
+def _is_motionless_internal_tail(actions: np.ndarray, remaining: int, *, eps: float = 1e-4) -> bool:
+    """True when an internal stage's remaining prefix is pure settle dwell before later motion.
+
+    Supervising such anchors with ``_hold_at_stage_end`` turns a cross-stage settle window into
+    an all-static freeze chunk; skipping hold supervision there prevents early stage-1 stopping.
+    """
+    arr = np.asarray(actions)
+    if remaining >= len(arr) or remaining < 1:
+        return False
+    prefix_still = remaining == 1 or float(np.max(np.abs(np.diff(arr[:remaining], axis=0)))) < eps
+    if not prefix_still:
+        return False
+    future_moves = float(np.max(np.abs(arr[remaining:] - arr[remaining - 1]))) >= eps
+    return future_moves
+
+
 @dataclasses.dataclass(frozen=True)
 class InstructionGranularity(transforms.DataTransformFn):
     """Train-time hierarchical prompt & paraphrase mixing on raw LeRobot samples.
@@ -105,14 +121,18 @@ class InstructionGranularity(transforms.DataTransformFn):
     2. v2 4-view hierarchical datasets (adding ``seq_coarse_task_index``, ``atomic_task_index``,
        ``frames_to_atomic_end``, ``rem_subgoal_task_index``, ``rem_atomic_task_index`` and
        optional ``task_variants`` in ``meta/kitchen_bci.json``):
-       - Coarse view (``coarse_weight``, default 35%): prefix-disambiguated or canonical full-task
-         prompt; continuous cross-stage action chunk.
-       - Atomic/Subgoal view (``atomic_weight``, default 30%): primitive skill prompt holding
+       - Coarse view (``coarse_weight``, default 50%): splits ``canonical_coarse_share`` (default
+         50%) directly onto the exact canonical evaluation prompt ``tasks[task_index]`` so default
+         eval prompts receive >=25% weight (vs 5.25% when buried inside 5 seq paraphrases), and the
+         rest onto prefix-disambiguated ``seq_coarse`` + paraphrases; continuous cross-stage chunk.
+       - Atomic/Subgoal view (``atomic_weight``, default 25%): primitive skill prompt holding
          cleanly at ``frames_to_atomic_end`` (plus ``subgoal_share_in_atomic`` on ``HEAT``
-         holding at ``frames_to_stage_end`` when ``fine != atomic``).
-       - Hierarchical bridge view (``bridge_weight``, default 20%): ``"<coarse> Current step: <atomic>"``
+         holding at ``frames_to_stage_end`` when ``fine != atomic``). Pure motionless internal
+         stage settle tails automatically fall through to continuous coarse supervision so the
+         policy does not learn to freeze between stages.
+       - Hierarchical bridge view (``bridge_weight``, default 15%): ``"<coarse> Current step: <atomic>"``
          aligning global task and active primitive representations with continuous actions.
-       - Markov remaining-plan view (``remaining_weight``, default 15%): suffix prompt for the
+       - Markov remaining-plan view (``remaining_weight``, default 10%): suffix prompt for the
          uncompleted remainder of the episode with continuous actions.
     """
 
@@ -121,11 +141,13 @@ class InstructionGranularity(transforms.DataTransformFn):
     fine_probability: float = 0.5
     action_key: str = "action"
     # 4-view weights on v2 multi-stage episodes:
-    coarse_weight: float = 0.35
-    atomic_weight: float = 0.30
-    bridge_weight: float = 0.20
-    remaining_weight: float = 0.15
+    coarse_weight: float = 0.50
+    atomic_weight: float = 0.25
+    bridge_weight: float = 0.15
+    remaining_weight: float = 0.10
     subgoal_share_in_atomic: float = 0.20
+    # Fraction of coarse-view draws pinned to exact canonical eval prompt `tasks[task_index]`.
+    canonical_coarse_share: float = 0.50
     # Optional controlled paraphrases: task_index -> tuple of phrasings (index 0 canonical).
     task_variants: dict[int, tuple[str, ...]] | None = None
     paraphrase_probability: float = 0.75
@@ -137,6 +159,11 @@ class InstructionGranularity(transforms.DataTransformFn):
         if len(variants) > 1 and self.paraphrase_probability > 0.0 and random.random() < self.paraphrase_probability:
             return variants[random.randrange(len(variants))]
         return variants[0]
+
+    def _pick_coarse(self, coarse: int, seq_coarse: int) -> str:
+        if self.canonical_coarse_share > 0.0 and random.random() < self.canonical_coarse_share:
+            return self.tasks[coarse]
+        return self._pick_prompt(seq_coarse)
 
     def __call__(self, data: dict) -> dict:
         coarse, fine = int(data["task_index"]), int(data["fine_task_index"])
@@ -154,24 +181,32 @@ class InstructionGranularity(transforms.DataTransformFn):
 
         # Single-stage atomic episodes (or explicit coarse-only override fine_probability <= 0).
         if (atomic == coarse and fine == coarse) or self.fine_probability <= 0.0:
+            if self.canonical_coarse_share > 0.0 and random.random() < self.canonical_coarse_share:
+                return {**data, "prompt": self.tasks[coarse]}
             return {**data, "prompt": self._pick_prompt(seq_coarse)}
 
         total_w = self.coarse_weight + self.atomic_weight + self.bridge_weight + self.remaining_weight
         if total_w <= 0.0:
-            return {**data, "prompt": self._pick_prompt(seq_coarse)}
+            return {**data, "prompt": self._pick_coarse(coarse, seq_coarse)}
 
         # random is reseeded per DataLoader worker by torch, unlike numpy.
         draw = random.random() * total_w
         if draw < self.coarse_weight:
-            return {**data, "prompt": self._pick_prompt(seq_coarse)}
+            return {**data, "prompt": self._pick_coarse(coarse, seq_coarse)}
 
         draw -= self.coarse_weight
         if draw < self.atomic_weight:
             if fine != atomic and fine != coarse and random.random() < self.subgoal_share_in_atomic:
-                held = _hold_at_stage_end(actions, int(data["frames_to_stage_end"]))
-                return {**data, self.action_key: held, "prompt": self._pick_prompt(fine)}
-            held = _hold_at_stage_end(actions, int(data["frames_to_atomic_end"]))
-            return {**data, self.action_key: held, "prompt": self._pick_prompt(atomic)}
+                rem = int(data["frames_to_stage_end"])
+                if not _is_motionless_internal_tail(actions, rem):
+                    held = _hold_at_stage_end(actions, rem)
+                    return {**data, self.action_key: held, "prompt": self._pick_prompt(fine)}
+                return {**data, "prompt": self._pick_coarse(coarse, seq_coarse)}
+            rem = int(data["frames_to_atomic_end"])
+            if not _is_motionless_internal_tail(actions, rem):
+                held = _hold_at_stage_end(actions, rem)
+                return {**data, self.action_key: held, "prompt": self._pick_prompt(atomic)}
+            return {**data, "prompt": self._pick_coarse(coarse, seq_coarse)}
 
         draw -= self.atomic_weight
         if draw < self.bridge_weight:

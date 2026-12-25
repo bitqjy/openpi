@@ -310,11 +310,12 @@ class LeRobotKitchenBCIDataConfig(DataConfigFactory):
     """
 
     fine_instruction_probability: float = 0.5
-    coarse_weight: float = 0.35
-    atomic_weight: float = 0.30
-    bridge_weight: float = 0.20
-    remaining_weight: float = 0.15
+    coarse_weight: float = 0.50
+    atomic_weight: float = 0.25
+    bridge_weight: float = 0.15
+    remaining_weight: float = 0.10
     subgoal_share_in_atomic: float = 0.20
+    canonical_coarse_share: float = 0.50
     paraphrase_probability: float = 0.75
     use_episode_repeats: bool = True
     # Joints only; gripper channels always stay absolute (different state/action units).
@@ -375,6 +376,7 @@ class LeRobotKitchenBCIDataConfig(DataConfigFactory):
                     bridge_weight=self.bridge_weight,
                     remaining_weight=self.remaining_weight,
                     subgoal_share_in_atomic=self.subgoal_share_in_atomic,
+                    canonical_coarse_share=self.canonical_coarse_share,
                     task_variants=task_variants,
                     paraphrase_probability=self.paraphrase_probability,
                 ),
@@ -778,6 +780,43 @@ _CONFIGS = [
         data=LeRobotKitchenBCIDataConfig(
             repo_id="/mnt/dex/b300/home/qujiayu/datasets/jiayu/kitchen_bci_v4_40pi_boost_20261214",
             fine_instruction_probability=0.5,
+        ),
+        batch_size=1024,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=2e-4,
+            decay_steps=22_000,
+            decay_lr=2e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0, vlm_lr_scale=0.1, vlm_freeze_steps=1_000),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader(KITCHEN_BCI_PI05_BASE),
+        num_train_steps=22_000,
+        save_interval=1_000,
+        keep_period=5_000,
+        num_workers=32,
+    ),
+    TrainConfig(
+        # v5 posture-optimized + R2 heated Markov + pick-funnel + tray anti-roll full fine-tune on B300.
+        # Bumps max_token_len=240 (RoPE-compatible with pi05_base) so worst-case 213-token D09 bridge +
+        # 32-D discrete state prompts never truncate, and aligns coarse sampling with eval prompts.
+        name="pi05_kitchen_bci_v5_b300",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=50,
+            max_token_len=240,
+            discrete_state_input=True,
+            action_dim=32,
+            rtc_training_max_delay=12,
+        ),
+        data=LeRobotKitchenBCIDataConfig(
+            repo_id="/mnt/dex/b300/home/qujiayu/datasets/jiayu/kitchen_bci_v5_40pi_boost",
+            fine_instruction_probability=0.5,
+            coarse_weight=0.50,
+            atomic_weight=0.25,
+            bridge_weight=0.15,
+            remaining_weight=0.10,
+            canonical_coarse_share=0.50,
         ),
         batch_size=1024,
         lr_schedule=_optimizer.CosineDecaySchedule(
